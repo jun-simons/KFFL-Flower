@@ -26,6 +26,14 @@ zero exactly when the two groups' (kernel-embedded) score distributions agree.
 Either way a constant score gives I_y = 0, so the penalty does not by itself
 prevent collapse.
 
+Score features (``rmi-score-features``).  ``"plain"`` uses z(r) directly, whose
+inner products can be negative.  ``"augmented"`` (notes/renyi_negativity.tex)
+uses z~(r) = [1, z(r)] / sqrt(2), so k~ = (1 + z^T z') / 2 lies in [0, 1] and
+the score Gram matrix is PSD, entrywise nonnegative and unit-diagonal.  The
+order-2 statistics only see squared kernel values, so this amounts to using the
+kernel ((1 + k) / 2)^2 instead of k^2; it is not by itself a nonnegativity
+guarantee for I_y.
+
 Federated computation follows the same FAIR1 / FAIR2 pattern as the KHSIC: the
 clients send A_{k,s,y} and n_{k,s,y}; the server forms I_y and sends back
 B_{s,y} = dR/dA_{s,y} = (2 w_y / ln 2) (A_{s,y} / c_y - A_y / b_y); each client
@@ -50,6 +58,20 @@ def features(r: torch.Tensor, num_freq: int, gamma: float, zeta: int) -> torch.T
     w = torch.tensor(rng.normal(0.0, math.sqrt(2.0 * gamma), num_freq), dtype=r.dtype)
     rw = r[:, None] * w[None, :]
     return torch.cat([torch.cos(rw), torch.sin(rw)], dim=1) / math.sqrt(num_freq)
+
+
+def augment(Z: torch.Tensor) -> torch.Tensor:
+    """``z~ = [1, z] / sqrt(2)``: unit norm, inner products ``(1 + z^T z') / 2`` in [0, 1]."""
+    return torch.cat([torch.ones(Z.shape[0], 1, dtype=Z.dtype), Z], dim=1) / math.sqrt(2.0)
+
+
+def score_features(r: torch.Tensor, num_freq: int, gamma: float, zeta: int, kind: str = "plain") -> torch.Tensor:
+    Z = features(r, num_freq, gamma, zeta)
+    if kind == "plain":
+        return Z
+    if kind == "augmented":
+        return augment(Z)
+    raise ValueError(f"unknown rmi score features {kind!r}")
 
 
 def strata(y: torch.Tensor, conditioning: str, num_classes: int) -> torch.Tensor:
@@ -115,7 +137,7 @@ def _local(cfg, model, X, s, y, num_groups, num_classes, zeta):
         raise ValueError("rmi uses paired sine/cosine features: rfm-dim must be even")
     scores = model(X).squeeze(-1)
     r = torch.sigmoid(scores) if cfg.fairness_output == "prob" else scores
-    Z = features(r, cfg.rfm_dim // 2, cfg.kernel_gamma_f, zeta)
+    Z = score_features(r, cfg.rfm_dim // 2, cfg.kernel_gamma_f, zeta, cfg.rmi_score_features)
     return local_sums(Z, s, strata(y, cfg.rmi_conditioning, num_classes))
 
 
