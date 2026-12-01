@@ -25,6 +25,8 @@ from dataclasses import dataclass
 
 import torch
 
+from kffl.fairness.rfm import RandomFeatureMap, derive_seed
+
 
 @dataclass(frozen=True)
 class LocalTerms:
@@ -162,3 +164,82 @@ def stratum_scales(n: torch.Tensor, mode: str, weights: str) -> torch.Tensor:
     """
     factor = 1.0 if mode == "none" else 2.0
     return factor * stratum_weights(n, weights) * _normaliser(n, mode)
+
+
+# --------------------------------------------------------------------------
+# Regulariser interface, called by the client and server apps
+# --------------------------------------------------------------------------
+
+
+def _encode_sensitive(s: torch.Tensor, num_groups: int, encoding: str) -> torch.Tensor:
+    """Input to ``phi_s``.  One-hot matches the "one-hot columns" of Sec. 6.5."""
+    if encoding == "one-hot":
+        return torch.nn.functional.one_hot(s.long(), num_groups).float()
+    if encoding == "raw":
+        return s.float().unsqueeze(-1)
+    raise ValueError(f"unknown sensitive encoding {encoding!r}")
+
+
+def _build_rfms(cfg, in_dim_s: int, zeta: int):
+    """``phi_s`` and ``phi_f``, both mapping into R^D from the shared seed zeta."""
+    phi_s = RandomFeatureMap(
+        in_dim_s, cfg.rfm_dim, cfg.kernel_gamma_s, derive_seed(zeta, "s"), cfg.rfm_kind
+    )
+    # phi_f acts on the scalar model score f(x; w).
+    phi_f = RandomFeatureMap(
+        1, cfg.rfm_dim, cfg.kernel_gamma_f, derive_seed(zeta, "f"), cfg.rfm_kind
+    )
+    return phi_s, phi_f
+
+
+def _model_output(model, X: torch.Tensor, how: str) -> torch.Tensor:
+    """``f(X; w)`` as fed to ``phi_f`` (App. G: "the model output, e.g. logits")."""
+    scores = model(X)
+    return torch.sigmoid(scores) if how == "prob" else scores
+
+
+def _local(cfg, model, X, s, y, num_groups, num_classes, zeta) -> LocalTerms:
+    """Eqs. (14), (19), (20), once per stratum (one stratum unless conditional)."""
+    s_enc = _encode_sensitive(s, num_groups, cfg.sensitive_encoding)
+    phi_s, phi_f = _build_rfms(cfg, s_enc.shape[1], zeta)
+    Z_s = phi_s(s_enc)
+    Z_f = phi_f(_model_output(model, X, cfg.fairness_output))
+    return local_terms(Z_s, Z_f, strata_onehot(y, cfg.khsic_conditioning, num_classes))
+
+
+def client_stats(cfg, model, X, s, y, num_groups, num_classes, zeta) -> dict[str, torch.Tensor]:
+    """FAIR1: ``Phi^i(w_t) = {M^{i,y}, mu_{s,i,y}, mu_{f,i,y}, n_{i,y}}``."""
+    t = _local(cfg, model, X, s, y, num_groups, num_classes, zeta)
+    return {"M": t.M, "mu_s": t.mu_s, "mu_f": t.mu_f, "n": t.n}
+
+
+def server_combine(cfg, stats: list[dict[str, torch.Tensor]]) -> tuple[dict, dict]:
+    """``G_y``, the stratum means and the scales ``c_y`` sent back in FAIR2.
+
+    The constants of Eq. (9) / App. A.6 and the weights ``w_y`` travel to the
+    clients as ``c_y``, so the summed FAIR2 reply is ``grad psi`` itself.  We send
+    ``mu_s`` and ``mu_f`` rather than the single matrix ``mu_s mu_f^T`` of
+    Algorithm 3 line 11, because the exact Jacobian of Eq. (15) needs ``mu_s``.
+    """
+    G, mu_s, mu_f, n = global_interaction([LocalTerms(**st) for st in stats])
+    psi_y = psi_values(G, n, cfg.psi_normalization)
+    w_y = stratum_weights(n, cfg.khsic_stratum_weights)
+    info = {"psi": float((w_y * psi_y).sum()), "n": int(n.sum())}
+    if len(psi_y) > 1:
+        info.update({f"psi_y{c}": float(v) for c, v in enumerate(psi_y)})
+    scale = stratum_scales(n, cfg.psi_normalization, cfg.khsic_stratum_weights).to(G.dtype)
+    return {"G": G, "mu_s": mu_s, "mu_f": mu_f, "scale": scale}, info
+
+
+def client_surrogate(cfg, model, X, s, y, num_groups, num_classes, zeta, broadcast) -> torch.Tensor:
+    """FAIR2: ``sum_y c_y <Omega_{i,y}(w), G_y>``; its gradient is Eq. (16) per stratum."""
+    local = _local(cfg, model, X, s, y, num_groups, num_classes, zeta)
+    Omega = local_interaction(  # Eq. (15), per stratum
+        M=local.M,
+        mu_s=broadcast["mu_s"],
+        mu_f_local=local.mu_f,
+        mu_f_global=broadcast["mu_f"],
+        n_i=local.n,
+        variant=cfg.omega_variant,
+    )
+    return (broadcast["scale"][:, None, None] * Omega * broadcast["G"]).sum()

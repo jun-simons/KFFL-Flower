@@ -21,12 +21,15 @@ class Split:
         Ground-truth label (binary 0/1 for classification, real for regression).
     s_partition : (n,) int64, optional
         Binary group used only to build the non-IID client split.
+    client : (n,) int64, optional
+        Natural client id (e.g. US state), used by ``partition="natural"``.
     """
 
     X: np.ndarray
     s: np.ndarray
     y: np.ndarray
     s_partition: np.ndarray | None = None
+    client: np.ndarray | None = None
 
     def __len__(self) -> int:
         return int(self.X.shape[0])
@@ -46,6 +49,7 @@ class Split:
             s=self.s[idx],
             y=self.y[idx],
             s_partition=None if self.s_partition is None else self.s_partition[idx],
+            client=None if self.client is None else self.client[idx],
         )
 
 
@@ -61,3 +65,4 @@ class Dataset:
     num_groups: int  # K, the number of sensitive groups
     sensitive_attribute: str
     num_classes: int = 2  # C, the number of label classes (0 for regression)
+    val: Split | None = None  # held out of train when val-fraction > 0

@@ -20,7 +20,8 @@ norms.  Options (``rmig-*`` in pyproject.toml):
                     "direct": paired RFF with joint Gaussian frequencies (Sec. 11),
                     D_J = rmig-joint-dim.  Its joint entropy is capped at log2 D_J,
                     so D_J must be large (see scripts/check_renyi_expanded.py).
-  order             rmig-alpha > 0, alpha != 1
+  order             rmig-alpha > 0; alpha = 1 is the von Neumann limit
+                    H_1(C) = -tr(rho log2 rho), rho = C / tr C
   conditioning      "none", or per true label y with weights w_y (Sec. 13)
 
 Federated computation (Sec. 12): clients send C_{S,k}, C_{R,k}, C_{SR,k}; the
@@ -29,7 +30,27 @@ server sums them, evaluates I, and returns B_R = dI/dC_R and B_SR = dI/dC_SR
 <B_R, C_{R,k}(w)> + <B_SR, C_{SR,k}(w)>, which sums to grad I exactly.
 
 Like ``rmi.py`` with sample weights, the value can be negative, so its minimum is
-not guaranteed to be at independence.
+not guaranteed to be at independence -- except in one case.  With the equality
+kernel on a categorical S, tensor joint features and alpha = 1, write
+rho_s = C_{R,s} / n_s for group s's normalised score covariance and pi_s = n_s / n.
+Then C_S = diag(n_s), C_SR = blockdiag(C_{R,s}) and C_R = sum_s C_{R,s}, so
+
+    H_1(C_S) = H(pi),   H_1(C_SR) = H(pi) + sum_s pi_s H_1(rho_s),
+    I_1 = H_1(sum_s pi_s rho_s) - sum_s pi_s H_1(rho_s)     (the Holevo quantity)
+
+which lies in [0, H(pi)] by concavity of the von Neumann entropy, with natural
+sample weights (no balancing), and is 0 iff every rho_s is the same.
+
+More generally, at alpha = 1 with tensor joint features and unit-norm v, z (the
+equality kernel or paired RFF), rho_SR = C_SR / n has partial traces exactly
+rho_S = C_S / n and rho_R = C_R / n, so I_1 is the quantum mutual information of
+rho_SR and is >= 0 by subadditivity of the von Neumann entropy, for any kernel on
+S; it is 0 iff rho_SR = rho_S (x) rho_R.  Neither argument holds for alpha != 1
+(Renyi entropies are not subadditive, and the block-diagonal chain rule fails):
+scripts/verify_lemmas.py has a counterexample at alpha = 2, and
+experiments/vn/check_nonnegativity.py finds negative values at 0.5, 2 and 3.
+Direct joint features do not reproduce the partial traces, so they carry no
+such guarantee at any order.
 """
 
 from __future__ import annotations
@@ -106,12 +127,25 @@ def power_trace(C: torch.Tensor, alpha: float) -> torch.Tensor:
 def entropy(C: torch.Tensor, alpha: float) -> torch.Tensor:
     """``H_alpha`` with trace normalisation, batched over the leading axis."""
     T = torch.diagonal(C, dim1=-2, dim2=-1).sum(dim=-1)
+    if alpha == 1.0:  # von Neumann: -sum p log2 p over the nonzero spectrum, p = ev / tr C
+        p = _spectrum(C) / T[..., None].clamp(min=1e-300)
+        return -torch.where(p > 0, p * torch.log2(p.clamp(min=1e-300)), torch.zeros_like(p)).sum(dim=-1)
     return (torch.log2(power_trace(C, alpha)) - alpha * torch.log2(T)) / (1.0 - alpha)
 
 
 def entropy_grad(C: torch.Tensor, alpha: float) -> torch.Tensor:
     """``dH_alpha / dC = alpha / ((1 - alpha) ln 2) (C^(alpha-1) / tr C^alpha - I / tr C)``."""
     T = torch.diagonal(C, dim1=-2, dim2=-1).sum(dim=-1)[..., None, None]
+    eye = torch.eye(C.shape[-1], dtype=C.dtype)
+    if alpha == 1.0:  # dH_1/dC = -(log rho + H_nat I) / (tr C ln 2), log taken on the support of C
+        ev, vecs = torch.linalg.eigh(C)
+        ev = ev.clamp(min=0.0)
+        keep = ev > 1e-12 * ev.amax(dim=-1, keepdim=True).clamp(min=1e-300)
+        p = ev / T[..., 0].clamp(min=1e-300)
+        logp = torch.where(keep, torch.log(p.clamp(min=1e-300)), torch.zeros_like(p))
+        H_nat = -(p * logp).sum(dim=-1)[..., None, None]
+        log_rho = vecs @ torch.diag_embed(logp) @ vecs.transpose(-2, -1)
+        return -(log_rho + H_nat * eye) / (T * math.log(2.0))
     Q = power_trace(C, alpha)[..., None, None]
     if alpha == 2.0:
         P = C
@@ -121,7 +155,6 @@ def entropy_grad(C: torch.Tensor, alpha: float) -> torch.Tensor:
         keep = ev > 1e-12 * ev.amax(dim=-1, keepdim=True).clamp(min=1e-300)
         powered = torch.where(keep, ev.clamp(min=1e-300) ** (alpha - 1.0), torch.zeros_like(ev))
         P = vecs @ torch.diag_embed(powered) @ vecs.transpose(-2, -1)
-    eye = torch.eye(C.shape[-1], dtype=C.dtype)
     return alpha / ((1.0 - alpha) * math.log(2.0)) * (P / Q - eye / T)
 
 

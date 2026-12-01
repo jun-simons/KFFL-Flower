@@ -29,13 +29,7 @@ from flwr.serverapp import Grid, ServerApp
 
 from kffl.config import KFFLConfig
 from kffl.dataset import get_dataset
-from kffl.fairness.khsic import (
-    LocalTerms,
-    global_interaction,
-    psi_values,
-    stratum_scales,
-    stratum_weights,
-)
+from kffl.fairness import get_regularizer
 from kffl.fairness.metrics import classification_report, regression_report
 from kffl.ml import build_model
 from kffl.utils import record_to_state, state_to_record, tensors_to_record
@@ -50,7 +44,8 @@ def main(grid: Grid, context: Context) -> None:
     rng = np.random.default_rng(cfg.seed)
 
     ds = get_dataset(
-        cfg.dataset, cfg.sensitive_attribute, cfg.exclude_sensitive_from_features
+        cfg.dataset, cfg.sensitive_attribute, cfg.exclude_sensitive_from_features,
+        cfg.dataset_options, cfg.val_fraction,
     )
     model = build_model(cfg.model, ds.num_features, cfg.model_init)
     weights = {k: v.clone() for k, v in model.state_dict().items()}  # w_0
@@ -72,23 +67,17 @@ def main(grid: Grid, context: Context) -> None:
         if cfg.uses_fairness and cfg.fairness_lambda != 0.0:
             zeta = fixed_zeta if cfg.rfm_resample == "once" else int(rng.integers(2**31 - 1))
 
-            # ---- FAIR1: collect Phi^i(w_t), assemble G(w_t) ------------------
-            terms = _fair1(grid, node_ids, weights, zeta, t)
-            G, mu_s, mu_f, n = global_interaction(terms)  # one G_y per stratum
-            psi_y = psi_values(G, n, cfg.psi_normalization)
-            w_y = stratum_weights(n, cfg.khsic_stratum_weights)
-            record["psi"] = float((w_y * psi_y).sum())
-            if len(psi_y) > 1:
-                record.update({f"psi_y{c}": float(v) for c, v in enumerate(psi_y)})
-            record["n"] = int(n.sum())
+            regulariser = get_regularizer(cfg.fairness_regularizer)
+
+            # ---- FAIR1: collect Phi^i(w_t), assemble the global statistics ----
+            stats = _fair1(grid, node_ids, weights, zeta, t)
+            broadcast, info = regulariser.server_combine(cfg, stats)
+            record.update(info)
 
             # ---- FAIR2: collect g^i(w_t), take the fairness step -------------
-            # The constants of Eq. (9) / App. A.6 and the weights w_y travel to
-            # the clients as c_y, so the summed reply is grad psi itself.
-            scale = stratum_scales(
-                n, cfg.psi_normalization, cfg.khsic_stratum_weights
-            ).to(G.dtype)
-            g = _fair2(grid, node_ids, G, mu_s, mu_f, scale, t)
+            # The broadcast carries every normalising constant, so the summed
+            # reply is the gradient of the regulariser itself.
+            g = _fair2(grid, node_ids, broadcast, t)
             # Alg. 1 line 3, with lambda from Eq. (10) reinstated (Sec. 3 absorbs
             # it into psi).
             step = cfg.fairness_step_size * cfg.fairness_lambda
@@ -123,7 +112,7 @@ def main(grid: Grid, context: Context) -> None:
 
 def _fair1(
     grid: Grid, node_ids: list[int], weights: dict, zeta: int, t: int
-) -> list[LocalTerms]:
+) -> list[dict[str, torch.Tensor]]:
     """Algorithm 3, lines 4-8: gather ``Phi(w_t) = {Phi^i(w_t)}``."""
     def content() -> RecordDict:
         return RecordDict(
@@ -140,44 +129,26 @@ def _fair1(
             for nid in node_ids
         ]
     )
-    terms = []
+    stats = []
     for reply in replies:
         _check(reply, "FAIR1")
-        arrays = reply.content["arrays"]
-        terms.append(
-            LocalTerms(
-                M=torch.from_numpy(arrays["M"].numpy()),
-                mu_s=torch.from_numpy(arrays["mu_s"].numpy()),
-                mu_f=torch.from_numpy(arrays["mu_f"].numpy()),
-                n=torch.from_numpy(arrays["n"].numpy()),
-            )
-        )
-    return terms
+        stats.append(record_to_state(reply.content["arrays"]))
+    return stats
 
 
 def _fair2(
     grid: Grid,
     node_ids: list[int],
-    G: torch.Tensor,
-    mu_s: torch.Tensor,
-    mu_f: torch.Tensor,
-    scale: torch.Tensor,
+    broadcast: dict[str, torch.Tensor],
     t: int,
 ) -> dict[str, torch.Tensor]:
-    """Algorithm 3, lines 10-13: gather ``g^i(w_t)`` and sum them (Lemma 2).
-
-    Algorithm 3 line 11 ships the single matrix ``mu_s mu_f^T``; we send the two
-    D-vectors instead (2D floats vs D^2, so the accounting of Table 2 is
-    unaffected) because the exact Jacobian of Eq. (15) needs ``mu_s`` alone.
-    """
+    """Algorithm 3, lines 10-13: send ``Lambda(w_t)``, gather ``g^i(w_t)`` and sum them."""
     replies = grid.send_and_receive(
         [
             Message(
                 content=RecordDict(
                     {
-                        "arrays": tensors_to_record(
-                            G=G, mu_s=mu_s, mu_f=mu_f, scale=scale
-                        )
+                        "arrays": tensors_to_record(**broadcast)
                     }
                 ),
                 message_type="query.fair2",
@@ -252,12 +223,19 @@ def _evaluate(model, weights: dict, ds) -> dict[str, float]:
     """Central evaluation on the test split, as the paper reports it."""
     model.load_state_dict(weights)
     model.eval()
-    with torch.no_grad():
-        scores = model(torch.from_numpy(ds.test.X)).squeeze(-1).numpy()
     report = (
         classification_report if ds.task == "classification" else regression_report
     )
-    return report(scores.astype(np.float64), ds.test.y.astype(np.float64), ds.test.s)
+
+    def scored(split) -> dict[str, float]:
+        with torch.no_grad():
+            scores = model(torch.from_numpy(split.X)).squeeze(-1).numpy()
+        return report(scores.astype(np.float64), split.y.astype(np.float64), split.s)
+
+    out = scored(ds.test)
+    if ds.val is not None:  # for choosing lambda without touching the test split
+        out.update({f"val_{k}": v for k, v in scored(ds.val).items()})
+    return out
 
 
 def _check(reply: Message, stage: str) -> None:
@@ -269,6 +247,7 @@ def _check(reply: Message, stage: str) -> None:
 def _summary(cfg: KFFLConfig, ds) -> str:
     return (
         f"{cfg.algorithm} | {ds.name}/{cfg.model} | {cfg.partition} | "
+        f"reg={cfg.fairness_regularizer} "
         f"khsic={cfg.khsic_conditioning}/{cfg.khsic_stratum_weights} "
         f"lambda={cfg.fairness_lambda} D={cfg.rfm_dim} alpha={cfg.alpha} "
         f"prox_mu={cfg.prox_mu:.4g} rounds={cfg.num_server_rounds} seed={cfg.seed}"

@@ -7,6 +7,10 @@ IID
 Non-IID
     "half of the clients have 90% of A_0 and 10% of A_1 while the other half
     has 90% of A_1 and 10% of A_0".
+
+Natural (not in the paper)
+    ``s`` is a per-sample client id supplied by the dataset (e.g. US state in
+    FOLKTABLES); client j gets exactly the samples with id j.
 """
 
 from __future__ import annotations
@@ -40,6 +44,12 @@ def partition(
         the price of only approximating the 90/10 ratios.
     """
     rng = np.random.default_rng(seed)
+
+    if scheme == "natural":
+        ids = np.unique(s)
+        if not np.array_equal(ids, np.arange(num_partitions)):
+            raise ValueError(f"natural partition: client ids {ids.tolist()} do not match num-partitions={num_partitions}")
+        return [np.flatnonzero(s == j) for j in range(num_partitions)]
 
     if scheme == "iid":
         idx = rng.permutation(len(s))
