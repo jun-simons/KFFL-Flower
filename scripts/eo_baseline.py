@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import csv
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -29,21 +30,24 @@ from kffl.dataset import get_dataset
 from kffl.fairness.metrics import classification_report
 from kffl.ml import build_model
 
-SENSITIVE = {"adult": "sex", "compas": "african-american"}
+SENSITIVE = {"adult": "sex", "compas": "african-american", "bank": "age"}
 BUDGETS = [1.0, 0.20, 0.15, 0.10, 0.07, 0.05, 0.03, 0.02, 0.01]
-COLUMNS = ["algorithm", "khsic_conditioning", "khsic_stratum_weights", "dataset",
+COLUMNS = ["algorithm", "model", "khsic_conditioning", "khsic_stratum_weights", "dataset",
            "sensitive_attribute", "partition", "seed", "fairness_lambda",
            "accuracy", "pos_rate", "spd", "eo", "fpr_gap", "eodds"]
 
 
-def fedavg_scores(dataset: str, partition: str, seed: int, ds) -> tuple[np.ndarray, np.ndarray]:
-    path = Path(f"results/models/fedavg_{dataset}_{partition}_s{seed}.pt")
+def fedavg_scores(dataset: str, partition: str, seed: int, ds, model_name: str) -> tuple[np.ndarray, np.ndarray]:
+    tag = "" if model_name == "logistic-regression" else f"_{model_name}"
+    path = Path(f"results/models/fedavg_{dataset}_{partition}{tag}_s{seed}.pt")
     if not path.exists():
         cfg = (f'algorithm="fedavg" dataset="{dataset}" sensitive-attribute="{SENSITIVE[dataset]}" '
-               f'partition="{partition}" seed={seed} save-model-path="{path.as_posix()}" '
-               f'results-path="results/models/fedavg_{dataset}_{partition}_s{seed}.json"')
-        subprocess.run(["flwr", "run", ".", "--run-config", cfg], check=True, capture_output=True)
-    model = build_model("logistic-regression", ds.num_features)
+               f'partition="{partition}" seed={seed} model="{model_name}" '
+               f'save-model-path="{path.as_posix()}" results-path="{path.with_suffix(".json").as_posix()}"')
+        # Same apps as `flwr run`, in one process (scripts/run_inprocess.py).
+        subprocess.run([sys.executable, "scripts/run_inprocess.py", "--run-config", cfg],
+                       check=True, capture_output=True)
+    model = build_model(model_name, ds.num_features)
     model.load_state_dict(torch.load(path))
     with torch.no_grad():
         return (model(torch.from_numpy(ds.train.X)).squeeze(-1).numpy(),
@@ -61,13 +65,14 @@ def main() -> None:
     p.add_argument("--dataset", default="adult", choices=sorted(SENSITIVE))
     p.add_argument("--partition", default="iid", choices=["iid", "non-iid"])
     p.add_argument("--seeds", default="0,1,2,3,4")
+    p.add_argument("--model", default="logistic-regression")
     args = p.parse_args()
 
     ds = get_dataset(args.dataset, SENSITIVE[args.dataset], True)
     s, y = ds.train.s, ds.train.y
     rows = []
     for seed in [int(v) for v in args.seeds.split(",")]:
-        train, test = fedavg_scores(args.dataset, args.partition, seed, ds)
+        train, test = fedavg_scores(args.dataset, args.partition, seed, ds, args.model)
         cuts = {g: np.quantile(train[s == g], np.linspace(0.0, 1.0, 201)) for g in (0, 1)}
         tp, fp, pos, neg = {}, {}, {}, {}
         for g in (0, 1):
@@ -81,14 +86,15 @@ def main() -> None:
             i, j = np.unravel_index(np.argmax(np.where(gap <= eps, correct, -1)), gap.shape)
             shifted = test - np.where(ds.test.s == 1, cuts[1][j], cuts[0][i])  # > 0 means positive
             r = classification_report(shifted.astype(np.float64), ds.test.y.astype(np.float64), ds.test.s)
-            rows.append({"algorithm": "fedavg+thresholds", "khsic_conditioning": "none",
+            rows.append({"algorithm": "fedavg+thresholds", "model": args.model, "khsic_conditioning": "none",
                          "khsic_stratum_weights": "", "dataset": args.dataset,
                          "sensitive_attribute": SENSITIVE[args.dataset], "partition": args.partition,
-                         "seed": seed, "fairness_lambda": eps, **{k: r[k] for k in COLUMNS[8:]}})
+                         "seed": seed, "fairness_lambda": eps, **{k: r[k] for k in COLUMNS[9:]}})
         print(f"seed {seed}: " + "  ".join(f"eps={r['fairness_lambda']:g}: {r['accuracy']:.3f}/{r['eodds']:.3f}"
                                             for r in rows[-len(BUDGETS):]), flush=True)
 
-    out = Path(f"results/eo_baseline_{args.dataset}_{args.partition}.csv")
+    tag = "" if args.model == "logistic-regression" else f"_{args.model}"
+    out = Path(f"results/eo_baseline_{args.dataset}_{args.partition}{tag}.csv")
     with out.open("w", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=COLUMNS)
         writer.writeheader()

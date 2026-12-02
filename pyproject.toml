@@ -39,13 +39,18 @@ clientapp = "kffl.client_app:app"
 algorithm = "kffl"
 
 # --- data (Appendix B.2 / B.3) --------------------------------------------
-dataset = "adult"                     # "adult" | "compas"
-# ADULT: "sex".  COMPAS: "african-american" (K=2) | "race-sex" (K=4) | "race" (K=6)
+dataset = "adult"                     # "adult" | "compas" | "bank" | "synthetic" | "folktables"
+# ADULT: "sex".  FOLKTABLES: "sex" | "race" (white vs not).  COMPAS: "african-american" (K=2) | "race-sex" (K=4) | "race" (K=6)
 sensitive-attribute = "sex"
-partition = "iid"                     # "iid" | "non-iid"
+partition = "iid"                     # "iid" | "non-iid" | "natural" (folktables: one state per client)
 non-iid-majority = 0.9                # App. B.3: 90% / 10% split of A_0, A_1
 non-iid-mode = "exact-ratio"          # "exact-ratio" | "use-all"  (see partition.py)
 exclude-sensitive-from-features = true
+# Loader options for "synthetic" (e.g. "noise=0.3,group-frac=0.5") and
+# "folktables" (e.g. "states=CA+TX+NY+FL,n-train=10000"); see those modules.
+dataset-options = ""
+# Fraction of the training split held out (fixed seed) for choosing lambda; 0 = none.
+val-fraction = 0.0
 
 # --- model / task (Appendix B.4) ------------------------------------------
 model = "logistic-regression"         # "logistic-regression" | "mlp"
@@ -82,6 +87,54 @@ sensitive-encoding = "one-hot"        # "one-hot" | "raw"
 # of overall (statistical parity).  Needs discrete labels.
 khsic-conditioning = "none"           # "none" (paper) | "label"
 khsic-stratum-weights = "prevalence"  # w_y: "prevalence" (n_y / n) | "uniform" (1 / C)
+
+# Which fairness regulariser KFFL's FAIR1/FAIR2 rounds compute.  "cdf" is an
+# extension beyond the paper (kffl/fairness/cdf.py, notes/cdf_idea.tex): squared
+# gaps between the groups' label-conditional CDFs of sigmoid(f(x; w)).
+fairness-regularizer = "khsic"        # "khsic" (paper) | "cdf" | "rmi" | "rmi-general" | "cs" | "qmi"
+cdf-tau = 0.5                         # decision threshold tau
+cdf-bandwidth = 0.05                  # h in the smoothed indicator sigmoid((t - r) / h)
+cdf-beta = 0.0                        # weight of the random thresholds (0 = tau only)
+cdf-num-thresholds = 0                # M random thresholds per round, T_j ~ Uniform(0, 1)
+cdf-label-weights = "uniform"         # w_y: "uniform" | "prevalence"
+# "rmi": order-2 matrix-based Renyi mutual information (kffl/fairness/rmi.py,
+# notes/renyi_idea.tex).  Uses rfm-dim (even: D = 2M sine/cosine features),
+# kernel-gamma-f and fairness-output from above.
+rmi-conditioning = "label"            # "label" (per true label) | "none"
+rmi-label-weights = "uniform"         # w_y: "uniform" | "prevalence"
+# "sample" is the note's weighting, which can go negative with imbalanced groups;
+# "balanced" weights each group equally and is zero only at independence.
+rmi-group-weighting = "balanced"      # "balanced" | "sample"
+# "augmented" uses [1, z(r)] / sqrt(2): a nonnegative, unit-diagonal score kernel
+# (notes/renyi_negativity.tex).
+rmi-score-features = "plain"          # "plain" | "augmented"
+# "rmi-general": matrix-based Renyi dependence for any sensitive attribute
+# (kffl/fairness/rmi_general.py, notes/renyi_expanded.tex).  Score features use
+# rfm-dim and kernel-gamma-f; RBF sensitive features use kernel-gamma-s and
+# sensitive-encoding.
+rmig-alpha = 2.0                      # Renyi order > 0; 1 = von Neumann (nonnegative with the equality kernel)
+rmig-sensitive-kernel = "equality"    # "equality" (exact one-hot) | "rbf" (random features)
+rmig-sensitive-dim = 10               # D_S for the rbf sensitive kernel (even)
+rmig-joint = "tensor"                 # "tensor" (v (x) z, exact Hadamard) | "direct" (joint RFF, rbf only)
+rmig-joint-dim = 200                  # D_J for direct joint features (even; small D_J biases upward)
+rmig-conditioning = "none"            # "none" | "label"
+rmig-label-weights = "uniform"        # w_y when conditioning on the label: "uniform" | "prevalence"
+# "cs": Cauchy-Schwarz divergence between the groups' kernel mean embeddings
+# (kffl/fairness/cs.py, notes/cauchy_schwartz.tex).  Score features use rfm-dim
+# (even) and kernel-gamma-f, anchored as [sqrt(c), z] / sqrt(c + 1).
+cs-conditioning = "none"             # "none" | "label"
+cs-label-weights = "uniform"         # w_y when conditioning on the label: "uniform" | "prevalence"
+cs-offset = 1.0                      # c >= 1 (the note's gamma); 1 gives [1, z] / sqrt(2)
+# "qmi": divergence-based Petz / sandwiched Renyi mutual information for a categorical
+# sensitive attribute (kffl/fairness/qmi.py, notes/qft_renyi.tex); nonnegative, no balancing.
+qmi-kind = "sandwiched"              # "petz" | "sandwiched" | "petz-min" | "mmd" (control)
+qmi-alpha = 2.0                      # order; 1 = Holevo.  Unsmoothed Petz 2 is ill-conditioned (see qmi.py)
+qmi-features = "rff"                 # "rff" (rfm-dim) | "grid" (2J + 1 features, O(J) messages)
+qmi-grid-size = 50                   # J
+qmi-grid-step = 0.1                  # h; the kernel has period 2 pi / h, which must exceed the score range
+qmi-depolarize = 0.0                 # e in (1 - e) M_s + e I / D
+qmi-conditioning = "none"            # "none" | "label"
+qmi-label-weights = "uniform"        # "uniform" | "prevalence"
 
 # --- fidelity switches for the paper's internal contradictions ------------
 # See README "Deviations from the paper" for why the defaults are what they are.

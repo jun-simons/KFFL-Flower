@@ -45,10 +45,13 @@ LAMBDA_GRIDS = {
 }
 
 FIELDS = [
-    "algorithm", "khsic_conditioning", "khsic_stratum_weights", "dataset",
+    "algorithm", "model", "fairness_regularizer", "khsic_conditioning", "khsic_stratum_weights",
+    "dataset",
     "sensitive_attribute", "partition", "seed",
     "fairness_lambda", "accuracy", "pos_rate", "spd", "eo", "fpr_gap", "eodds", "spd_multi",
     "eo_multi", "spd_multi_min20", "eo_multi_min20", "rmse", "ks", "train_loss", "psi",
+    # final value of the regulariser itself (last round), per method
+    "cdf_R", "rmi", "rmi_y0", "rmi_y1", "rmig", "rmig_y0", "rmig_y1", "cs", "cs_y0", "cs_y1", "qmi",
 ]
 
 
@@ -110,6 +113,8 @@ def run_one(lam: float, seed: int, args, run_dir: Path) -> dict:
         "dataset": cfg["dataset"],
         "sensitive_attribute": cfg["sensitive_attribute"],
         "partition": cfg["partition"],
+        "model": cfg.get("model", "logistic-regression"),
+        "fairness_regularizer": cfg.get("fairness_regularizer", "khsic"),
         "khsic_conditioning": cfg.get("khsic_conditioning", "none"),
         "khsic_stratum_weights": cfg.get("khsic_stratum_weights", "prevalence"),
         "seed": seed,
@@ -141,7 +146,7 @@ def main() -> None:
     p.add_argument("--algorithm", default="kffl")
     p.add_argument("--dataset", default="adult")
     p.add_argument("--sensitive", default=None, help="sensitive-attribute override")
-    p.add_argument("--partition", default="iid", choices=["iid", "non-iid"])
+    p.add_argument("--partition", default="iid", choices=["iid", "non-iid", "natural"])
     p.add_argument("--seeds", default="0", help="comma-separated")
     p.add_argument("--grid", default=None, help=f"one of {sorted(LAMBDA_GRIDS)}")
     p.add_argument("--lambdas", default=None, help="comma-separated; overrides --grid")

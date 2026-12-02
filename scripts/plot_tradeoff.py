@@ -47,21 +47,30 @@ def main() -> None:
     p.add_argument("--gaps", default="spd,eo",
                    help="two gap columns, e.g. spd_multi,eo_multi (Eqs. 3-4)")
     p.add_argument("--out", type=Path, default=Path("results/tradeoff.png"))
+    p.add_argument("--labels", default=None, help="comma-separated legend labels, one per CSV")
     args = p.parse_args()
 
     gaps = tuple(args.gaps.split(","))
     names = tuple(g.upper().replace("_MULTI", "_multi") for g in gaps)
 
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.5), constrained_layout=True)
-    for path in args.csvs:
+    custom = args.labels.split(",") if args.labels else [None] * len(args.csvs)
+    for path, custom_label in zip(args.csvs, custom):
         with path.open() as fh:
             rows = list(csv.DictReader(fh))
         first = rows[0]
         method = first["algorithm"].upper()
-        if (first.get("khsic_conditioning") or "none") != "none":
+        if first.get("fairness_regularizer") == "cdf":
+            method += "-CDF"
+        elif first.get("fairness_regularizer") == "rmi":
+            method += "-RMI"
+        elif (first.get("khsic_conditioning") or "none") != "none":
             method += f"-cond[{first['khsic_stratum_weights']}]"
+        if first.get("model") == "mlp":
+            method += " (MLP)"
         label = (f"{method} {first['dataset']}/"
                  f"{first['sensitive_attribute']} ({first['partition']})")
+        label = custom_label or label
         summary = summarize(rows, gaps)
 
         print(f"\n{label}   [{path}]")
